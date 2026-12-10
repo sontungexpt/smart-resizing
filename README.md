@@ -1,31 +1,36 @@
 # smart-resizing.nvim
 
-A lightweight Neovim plugin that provides intelligent window resizing with center-aware space distribution, edge-aware behavior, and configurable hold-to-accelerate support.
+A lightweight Neovim plugin for balanced window resizing, edge-aware separator movement, and hold-to-accelerate support.
 
-Unlike Neovim's default window resizing, `smart-resizing.nvim` considers the current window's position relative to the editor center and distributes space between neighboring windows to provide a more balanced and predictable resizing experience.
+Unlike a simple window resize command, `smart-resizing.nvim` considers the active window's position in the current split layout. When the window has neighbours on both sides, it distributes the requested size change between them. When the window touches an outer edge, it preserves directional separator movement.
+
+## Requirements
+
+- Neovim 0.13 or later.
 
 ## Features
 
-### Smart Window Resizing
+### Balanced window resizing
 
-- **Center-aware resizing:** Uses the active window center as a reference when deciding how to distribute space.
-- **Edge-aware behavior:** Automatically adjusts resizing direction when the current window is at an edge.
-- **Neighbor space distribution:** Borrows space from neighboring windows when necessary instead of blindly resizing the current window.
-- **Minimum size awareness:** Respects `winminwidth` and `winminheight` when distributing space.
-- **Floating window support:** Supports resizing floating windows without applying tiled-window balancing logic.
-- **Width and height support:** Provides independent resizing operations for both dimensions.
-- **Vim count support:** Supports built-in counts, such as `5` followed by your resize mapping.
+- **Two-sided space distribution:** Shares resizing between neighbours on both sides of the active window.
+- **Uneven step distribution:** Splits odd-sized steps across both sides, alternating the extra cell according to the active window's size parity.
+- **Shortfall redistribution:** When one side cannot provide or receive its requested share, the other side is asked to cover the remaining amount.
+- **Edge-aware separator movement:** Preserves directional behavior when the active window touches an outer edge.
+- **Minimum-size awareness:** Considers `winminwidth` and `winminheight` when estimating available space and shrinking the active window.
+- **Floating-window support:** Resizes floating windows directly without tiled-window balancing.
+- **Width and height support:** Resizes either dimension independently.
+- **Vim count support:** Supports built-in counts, such as `5` followed by a resize mapping.
 
-### Hold-to-Accelerate
+### Hold-to-accelerate
 
-Provides optional progressive acceleration when holding a resize key.
+Repeated resize calls can progressively increase the resizing step while the same operation is held.
 
-- **Continuous hold detection:** Consecutive key repeats are treated as one continuous hold within a configurable timeout.
-- **Configurable threshold:** Determines how long a key must be held before acceleration begins.
-- **Smooth acceleration:** Uses a quadratic ease-in curve to progressively increase the resizing step.
-- **Configurable maximum speed:** Controls the maximum resizing speed relative to the base step.
-- **Fractional step accumulation:** Carries fractional movement between repetitions to make acceleration smoother.
-- **Predictable counts:** Explicit Vim counts bypass acceleration and always perform the requested number of repetitions.
+- **Continuous hold detection:** Treats consecutive calls as one hold operation while they arrive within an internal timeout.
+- **Configurable threshold:** Controls how long the operation must be repeated before acceleration starts.
+- **Smooth acceleration:** Uses a quadratic ease-in curve to increase the resizing step progressively.
+- **Configurable maximum speed:** Sets the maximum speed relative to the base step.
+- **Fractional step accumulation:** Carries fractional movement between calls instead of discarding it.
+- **Predictable counts:** Explicit counts bypass acceleration.
 
 Acceleration is enabled by default.
 
@@ -41,7 +46,7 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim):
         step = 1,
         accelerate = {
             enabled = true,
-            threshold_ms = 120,
+            threshold_ms = 110,
             ramp_ms = 1500,
             max_multiplier = 6,
         },
@@ -49,21 +54,21 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 }
 ```
 
-The plugin exposes functions that can be loaded directly from keymaps, so it does not need to load during startup.
+The plugin exposes functions that can be called from keymaps. Requiring it inside a mapping callback allows it to remain unloaded until the mapping is used.
 
 ## Configuration
 
-All options are optional.
+All configuration options are optional.
 
 ```lua
 require("smart-resizing").setup({
-    -- Default number of cells per resize operation.
+    -- Default number of cells per resize repetition.
     step = 1,
 
     -- Hold-to-accelerate configuration.
     accelerate = {
         enabled = true,
-        threshold_ms = 120,
+        threshold_ms = 110,
         ramp_ms = 1500,
         max_multiplier = 6,
     },
@@ -72,24 +77,23 @@ require("smart-resizing").setup({
 
 ### Configuration options
 
-| Option | Type | Default | Description |
-|---|---|---:|---|
-| `step` | integer | `1` | Default number of cells per resize repetition. |
-| `accelerate` | boolean or table | `true` | Enables or configures hold-to-accelerate behavior. |
-| `accelerate.enabled` | boolean | `true` | Enables or disables acceleration. |
-| `accelerate.threshold_ms` | integer | `120` | Holding duration required before acceleration starts. |
-| `accelerate.ramp_ms` | integer | `1500` | Duration required to reach maximum acceleration after the threshold. |
-| `accelerate.max_multiplier` | number | `6` | Maximum resizing speed relative to the base step. |
+| Option                      | Type    | Default | Description                                                                                                                                |
+| --------------------------- | ------- | ------: | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `step`                      | integer |     `1` | Default number of cells per resize repetition.                                                                                             |
+| `accelerate.enabled`        | boolean |  `true` | Enables or disables hold-to-accelerate.                                                                                                    |
+| `accelerate.threshold_ms`   | integer |   `110` | Hold duration required before acceleration starts.                                                                                         |
+| `accelerate.ramp_ms`        | integer |  `1500` | Time taken to reach maximum acceleration after the threshold. A value of `0` applies maximum acceleration immediately after the threshold. |
+| `accelerate.max_multiplier` | number  |     `6` | Maximum resizing speed relative to the base step. Values below `1` are treated as `1`.                                                     |
+
+`accelerate` is a configuration table; use `accelerate.enabled = false` to disable acceleration.
 
 ### Acceleration tuning
 
-The acceleration behavior can be customized depending on your preferred resizing feel.
-
-| Parameter | Increase | Decrease |
-|---|---|---|
-| `threshold_ms` | Acceleration starts later. | Acceleration starts sooner. |
-| `ramp_ms` | Slower, smoother acceleration. | Faster acceleration. |
-| `max_multiplier` | Higher maximum speed. | Lower maximum speed. |
+| Parameter        | Increase                             | Decrease                      |
+| ---------------- | ------------------------------------ | ----------------------------- |
+| `threshold_ms`   | Acceleration starts later.           | Acceleration starts sooner.   |
+| `ramp_ms`        | Takes longer to reach maximum speed. | Reaches maximum speed sooner. |
+| `max_multiplier` | Increases maximum speed.             | Reduces maximum speed.        |
 
 #### Faster, more aggressive
 
@@ -117,16 +121,6 @@ require("smart-resizing").setup({
 
 #### Disable acceleration
 
-Using the boolean shorthand:
-
-```lua
-require("smart-resizing").setup({
-    accelerate = false,
-})
-```
-
-Or using the configuration table:
-
 ```lua
 require("smart-resizing").setup({
     accelerate = {
@@ -139,156 +133,171 @@ Setting `max_multiplier = 1` also effectively disables progressive acceleration.
 
 ### Internal hold detection
 
-The plugin uses an internal constant to determine whether consecutive key repeats belong to the same hold operation.
+The plugin uses an internal constant to decide whether consecutive resize calls belong to the same hold operation.
 
-| Constant | Default | Description |
-|---|---:|---|
-| `HOLD_TIMEOUT_MS` | `100` ms | Maximum interval between consecutive key repeats before a new hold is detected. |
+| Constant          | Default | Description                                                                           |
+| ----------------- | ------: | ------------------------------------------------------------------------------------- |
+| `HOLD_TIMEOUT_MS` | `80` ms | Maximum interval between consecutive resize calls before a new hold operation starts. |
 
-This is currently an internal implementation detail rather than a public configuration option.
-
-If acceleration frequently resets while holding a key, your terminal or operating system may have a relatively slow key-repeat rate. In that case, consider increasing `HOLD_TIMEOUT_MS`.
+This is an internal implementation detail, not a public configuration option. If acceleration frequently resets while repeating a mapping, the terminal or operating system may have a relatively slow key-repeat rate. You can increase `HOLD_TIMEOUT_MS` in the implementation if needed.
 
 ## Usage
 
-The plugin only provides resizing functions. You can bind them to your preferred key combinations.
+The plugin does not define keymaps. Bind its functions to the keys that suit your workflow.
 
 ### Recommended keymaps
 
-```lua
-local resize = require("smart-resizing")
+The following example uses opposite directional keys to move the split separator:
 
+```lua
 -- Width
 vim.keymap.set("n", "<A-h>", function()
-    resize.decrease("width")
-end, { desc = "Decrease window width" })
+    require("smart-resizing").decrease("width")
+end, { desc = "Move vertical separator left" })
 
 vim.keymap.set("n", "<A-l>", function()
-    resize.increase("width")
-end, { desc = "Increase window width" })
+    require("smart-resizing").increase("width")
+end, { desc = "Move vertical separator right" })
 
 -- Height
 vim.keymap.set("n", "<A-k>", function()
-    resize.decrease("height")
-end, { desc = "Decrease window height" })
+    require("smart-resizing").decrease("height")
+end, { desc = "Move horizontal separator up" })
 
 vim.keymap.set("n", "<A-j>", function()
-    resize.increase("height")
-end, { desc = "Increase window height" })
+    require("smart-resizing").increase("height")
+end, { desc = "Move horizontal separator down" })
 ```
+
+With `lazy.nvim`, requiring the module inside the callback lets the first keypress load the plugin.
 
 ### Custom step
 
-You can override the default step for individual operations:
+You can override the configured step for an individual operation:
 
 ```lua
 local resize = require("smart-resizing")
 
--- Resize by 3 cells.
+-- Resize by 3 cells per repetition.
 resize.increase("width", 3)
 resize.decrease("height", 3)
 ```
 
 ### Vim counts
 
-The plugin supports Vim's built-in count:
+The plugin supports Vim's built-in count. For example, pressing `5` followed by your resize mapping performs five repetitions using the configured step.
 
 ```lua
--- Press 5 followed by your resize mapping
--- to perform 5 resizing repetitions.
 vim.keymap.set("n", "<A-l>", function()
     require("smart-resizing").increase("width")
-end)
+end, { desc = "Increase window width" })
 ```
 
-When a count is provided, acceleration is skipped to ensure predictable results.
-
-For example, `5<A-l>` performs exactly five resizing repetitions using the configured base step.
+When a Vim count is supplied, acceleration is skipped so the number of repetitions remains predictable.
 
 You can also pass the repetition count explicitly:
 
 ```lua
 -- Increase width by 1 cell, repeated 5 times.
-require("smart-resizing").increase("width", 1, 5)
+resize.increase("width", 1, 5)
+```
+
+### Combining a custom step and count
+
+The public functions accept `dim`, `step`, and `count` as positional arguments:
+
+```lua
+-- Increase width by 2 cells per repetition, repeated 3 times.
+resize.increase("width", 2, 3)
+
+-- Decrease height by 1 cell, repeated 5 times.
+resize.decrease("height", 1, 5)
 ```
 
 ## API
 
 ### `setup(opts?)`
 
-Configure the plugin.
+Configure the plugin's default step and acceleration behavior.
 
 ```lua
 require("smart-resizing").setup({
     step = 1,
     accelerate = {
         enabled = true,
-        threshold_ms = 120,
+        threshold_ms = 110,
         ramp_ms = 1500,
         max_multiplier = 6,
     },
 })
 ```
 
-Supports both boolean and table-based acceleration configuration:
-
-```lua
--- Enable acceleration.
-require("smart-resizing").setup({
-    accelerate = true,
-})
-
--- Disable acceleration.
-require("smart-resizing").setup({
-    accelerate = false,
-})
-```
-
 ### `increase(dim, step?, count?)`
 
-Increase the size of the current window.
+Increase the active window's size.
 
-| Parameter | Type | Description |
-|---|---|---|
-| `dim` | `"width"` or `"height"` | Dimension to resize. |
-| `step` | integer? | Number of cells per repetition. Defaults to `config.step`. |
-| `count` | integer? | Number of repetitions. Defaults to `vim.v.count1`. |
+| Parameter | Type                    | Description                                        |
+| --------- | ----------------------- | -------------------------------------------------- |
+| `dim`     | `"width"` or `"height"` | Dimension to resize.                               |
+| `step`    | integer?                | Cells per repetition. Defaults to `config.step`.   |
+| `count`   | integer?                | Number of repetitions. Defaults to `vim.v.count1`. |
 
 Examples:
 
 ```lua
--- Increase width by 1.
-resize.increase("width")
-
--- Increase height by 2.
-resize.increase("height", 2)
-
--- Increase width by 1, repeated 5 times.
-resize.increase("width", 1, 5)
+resize.increase("width")       -- Default step, one repetition.
+resize.increase("height", 2)   -- Two cells, one repetition.
+resize.increase("width", 1, 5) -- One cell, five repetitions.
 ```
 
 ### `decrease(dim, step?, count?)`
 
-Decrease the size of the current window.
-
-It accepts the same parameters as `increase()`.
+Decrease the active window's size. It accepts the same parameters as `increase()`.
 
 ```lua
--- Decrease width by 1.
 resize.decrease("width")
-
--- Decrease height by 2.
 resize.decrease("height", 2)
-
--- Decrease width by 1, repeated 5 times.
 resize.decrease("width", 1, 5)
 ```
 
-## How Acceleration Works
+## Resizing behavior
 
-The plugin calculates resizing speed based on how long the key has been continuously held.
+### Windows with neighbours on both sides
 
-After the configured threshold, acceleration follows a quadratic ease-in curve:
+When the active window has neighbours on both sides along the selected dimension, each repetition distributes its requested cells between the `before` and `after` sides.
+
+- `increase()` takes space from both sides.
+- `decrease()` gives space back to both sides.
+- Even steps are split equally.
+- For odd steps, the extra cell is assigned according to the active window's current size parity.
+- If one side cannot provide or receive its share, the other side is asked to cover the shortfall.
+
+### Windows at an outer edge
+
+When the active window touches an outer edge, only one separator can move. The plugin preserves directional separator behavior:
+
+| Active window position | Operation    | Effect on active window |
+| ---------------------- | ------------ | ----------------------- |
+| Left or top edge       | `increase()` | Grows                   |
+| Left or top edge       | `decrease()` | Shrinks                 |
+| Right or bottom edge   | `increase()` | Shrinks                 |
+| Right or bottom edge   | `decrease()` | Grows                   |
+
+This is intentional: the operation moves the available separator in the requested direction rather than always interpreting `increase()` as “make the active window larger.”
+
+### Floating windows
+
+Floating windows do not participate in tiled-window space distribution. The plugin resizes the floating window directly along the requested dimension.
+
+### No separator along the selected dimension
+
+If no neighbouring separator exists along the requested dimension, the operation does nothing.
+
+## How acceleration works
+
+Acceleration is based on the time between calls to the same resize operation.
+
+After `threshold_ms`, speed follows a quadratic ease-in curve:
 
 \[
 speed(t) = 1 + (M - 1)t^2
@@ -296,30 +305,23 @@ speed(t) = 1 + (M - 1)t^2
 
 Where:
 
-- `M` is the configured `max_multiplier`.
-- `t` is the normalized acceleration progress, clamped between `0` and `1`.
+- `M` is `max_multiplier`.
+- `t` is the elapsed acceleration time after the threshold, divided by `ramp_ms` and clamped between `0` and `1`.
 
-The normalized progress is calculated as:
+The calculated speed is applied to the base step. Fractional movement is carried between calls so that fractional increments are not discarded.
 
-\[
-t = \frac{elapsed - threshold}{ramp}
-\]
-
-The resulting speed gradually increases from the base step to the maximum multiplier.
-
-Fractional movement is accumulated between repetitions, allowing the resizing step to increase progressively without unnecessarily discarding fractional values.
-
-When the key is released or the interval between repeats exceeds `HOLD_TIMEOUT_MS`, the next operation starts a new acceleration cycle.
+A new acceleration cycle starts when the direction, dimension, or active window changes, or when the interval between calls exceeds `HOLD_TIMEOUT_MS`. Explicit Vim counts and explicit `count` arguments bypass acceleration.
 
 ## Limitations
 
-- Resizing behavior can be less predictable in complex layouts with many neighboring windows.
-- When neighboring windows cannot provide enough space, the algorithm may fall back to resizing the current window directly.
-- Acceleration depends on repeated key events, so its behavior is influenced by terminal and operating system key-repeat settings.
-- Floating windows use a simpler resizing strategy and do not participate in tiled-window space distribution.
-- Vim counts intentionally bypass acceleration.
+- Available space is estimated from directional neighbours. Neovim determines the actual result, so layout constraints can prevent the requested amount from being applied.
+- Complex nested layouts may not distribute space exactly as expected in every situation.
+- Minimum window sizes can prevent further growth or shrinking.
+- Floating windows use direct resizing and do not participate in tiled-window space distribution.
+- Acceleration depends on repeated key events and is affected by terminal and operating-system key-repeat settings.
+- Explicit counts bypass acceleration.
 
-The resizing algorithm is intentionally kept lightweight. Feedback and suggestions for improving its behavior are welcome.
+The implementation keeps layout state live rather than caching window sizes or neighbour relationships between resize calls.
 
 ## Preview
 

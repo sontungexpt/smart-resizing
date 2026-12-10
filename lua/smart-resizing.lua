@@ -1,84 +1,22 @@
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local fn, api, o = vim.fn, vim.api, vim.o
 
 local M = {}
 
+---@alias Dimension "width"|"height"
+---@alias Side "before"|"after"
+
 ---@class AccelerateConfig
----@field enabled boolean Speed up while a key is held down (default: true)
----@field threshold_ms integer Holding longer than this starts the speedup (default: 100)
----@field ramp_ms integer Time to go from normal speed to max speed (default: 1400)
----@field max_multiplier number Max speed as a multiple of `step` (default: 6)
+---@field enabled boolean Speed up while a key is held
+---@field threshold_ms integer Time before acceleration starts
+---@field ramp_ms integer Time to reach maximum speed (0 = immediate)
+---@field max_multiplier number Maximum speed relative to step
 
 ---@class Config
----@field step integer Cells per repetition when `step` is not passed (default: 1)
+---@field step integer Default cells per repetition
 ---@field accelerate AccelerateConfig
 
---[[
-HOW IT BALANCES (no cached state)
-
-  Every repetition reads the live layout and splits its `step` cells evenly
-  between the `before` side (left/up) and the `after` side (right/down).
-  When `step` is odd, the spare cell goes to whichever side the current
-  window size's parity selects, so consecutive repeats alternate sides.
-  Nothing is remembered between calls, so other plugins, mouse drags,
-  :wincmd or any other event can change the layout at any time without
-  confusing the next resize.
-
-  Space is always taken from the nearest neighbour first, and a farther
-  neighbour is only touched once the nearer one is at its minimum size.
-  If one side has no room left, the other side covers the rest.
-
-  STATE POLICY
-  Layout state (window sizes, positions, neighbours, minimum sizes) is read
-  live inside every resize and never stored. The only thing remembered
-  between calls is the key-hold timer used for acceleration. It holds no
-  layout information, it is discarded as soon as it is older than
-  HOLD_TIMEOUT_MS, and it is also discarded when the key, direction or
-  window changes, so it cannot go stale.
-
-HOW TO TUNE THE FEEL (all values can be overridden in setup({ ... }))
-
-  step
-    Base cells moved per key press (and per repeat while a key is held).
-    Increase -> every press moves more. Decrease -> finer control.
-    Minimum is 1.
-
-  accelerate.enabled
-    true  -> speed grows while a key is held down.
-    false -> constant speed, always `step` cells per repeat.
-    Acceleration is skipped when you use a count (e.g. `5<key>`),
-    so a count always moves exactly count * step cells.
-
-  accelerate.threshold_ms   (default 100)
-    How long you must hold the key before acceleration starts.
-    Increase -> acceleration starts later (safer for short taps).
-    Decrease -> acceleration starts sooner (e.g. 50).
-
-  accelerate.ramp_ms        (default 1400)
-    How long it takes to go from normal speed to max speed
-    after the threshold has passed.
-    Increase -> slower, smoother ramp-up (e.g. 2000).
-    Decrease -> reaches max speed faster (e.g. 700).
-
-  accelerate.max_multiplier (default 6)
-    Top speed as a multiple of `step`. With step = 1, the max is
-    6 cells per repeat; with step = 2, it is 12.
-    Increase -> faster top speed (e.g. 10). Decrease -> gentler (e.g. 3).
-    Set to 1 to effectively disable acceleration.
-
-  HOLD_TIMEOUT_MS (constant below, default 100)
-    Max gap between two key repeats to count as "still holding".
-    Increase if acceleration keeps resetting (slow OS key-repeat rate).
-    Decrease if quick separate taps are mistaken for a hold.
-
-EXAMPLES
-  Faster, more aggressive:
-    accelerate = { threshold_ms = 50, ramp_ms = 700, max_multiplier = 10 }
-  Slower, more precise:
-    accelerate = { threshold_ms = 400, ramp_ms = 2000, max_multiplier = 3 }
-  No acceleration:
-    accelerate = { enabled = false }
---]]
+---@type Config
 local config = {
 	step = 1,
 	accelerate = {
@@ -89,295 +27,450 @@ local config = {
 	},
 }
 
--- A key counts as "held" while repeats arrive faster than this (ms).
--- Raise it (e.g. 150) if acceleration keeps resetting because your OS
--- key-repeat is slow; lower it if separate quick taps count as a hold.
+-- Maximum interval between consecutive key repeats to consider
+-- them part of the same continuous hold operation.
 local HOLD_TIMEOUT_MS = 80
 
----`before` is the left/up side, `after` is the right/down side.
----`pos` is the index into nvim_win_get_position() ({row, col}).
----`winmin` is the name of the option holding the minimum window size.
+---@class HoldState
+---@field win integer
+---@field sign integer
+---@field dim Dimension
+---@field start number
+---@field last number
+---@field carry number
+
+-- Acceleration state only. No window-layout information is cached.
+---@type HoldState?
+local hold
+
+---Dimension-specific operations.
+---
+---`before` means left/top; `after` means right/bottom.
+---
+---The anchor is the edge that stays fixed:
+---  before -> right/bottom
+---  after  -> left/top
+---
+---The neighbour on the moving side is resized first by nvim_win_resize().
 local DIMS = {
 	width = {
-		pos = 2,
-		set = api.nvim_win_set_width,
-		get = api.nvim_win_get_width,
+		width = true,
+		limit = "columns",
 		winmin = "winminwidth",
-		before = "h",
-		after = "l",
+		get = api.nvim_win_get_width,
+
+		key = {
+			before = "h",
+			after = "l",
+		},
+
+		anchor = {
+			before = { anchor = "right" },
+			after = { anchor = "left" },
+		},
 	},
+
 	height = {
-		pos = 1,
-		set = api.nvim_win_set_height,
-		get = api.nvim_win_get_height,
+		width = false,
+		limit = "lines",
 		winmin = "winminheight",
-		before = "k",
-		after = "j",
+		get = api.nvim_win_get_height,
+
+		key = {
+			before = "k",
+			after = "j",
+		},
+
+		anchor = {
+			before = { anchor = "bottom" },
+			after = { anchor = "top" },
+		},
 	},
 }
 
-local win_getid, winnr = fn.win_getid, fn.winnr
+local winnr, win_getid = fn.winnr, fn.win_getid
 
----Window id in a direction (e.g. "h", "2l"), relative to the current window
-local function winid(direction)
-	return win_getid(winnr(direction))
-end
+---Resize a window to an absolute size.
+---
+---When `side` is provided, its opposite edge remains anchored.
+---When `side` is nil, use the default anchor.
+local function resize(d, win, size, side)
+	local width, height
 
----+1 if the window is on the `before` edge, -1 if on the `after` edge,
----nil if it has neighbours on both sides. +1 moves the separator toward `after`.
-local function edge_direction(d)
-	local cur = winnr()
-	if cur == winnr(d.after) then
-		return -1
-	elseif cur == winnr(d.before) then
-		return 1
+	if d.width then
+		width, height = size, -1
+	else
+		width, height = -1, size
+	end
+
+	if side then
+		api.nvim_win_resize(win, width, height, d.anchor[side])
+	else
+		api.nvim_win_resize(win, width, height)
 	end
 end
 
----Split `step` cells between the `before` and `after` side.
----Even steps split evenly. For an odd step the spare cell goes to a side
----chosen by the parity of the live window size, so it alternates between
----repeats without remembering anything.
+---Move one edge of a window by `delta` cells.
+---
+---Positive delta grows the window; negative delta shrinks it.
+---Returns the actual size change, which may differ from the requested delta
+---when minimum sizes or layout constraints prevent the requested resize.
+local function stretch(d, win, side, delta)
+	local size = d.get(win)
+	local target = math.max(1, size + delta)
+
+	if target == size then
+		return 0
+	end
+
+	resize(d, win, target, side)
+
+	return d.get(win) - size
+end
+
+---Split an amount between the before and after sides.
+---
+---Even amounts are divided equally.
+---For odd amounts, the spare cell goes to the side selected by the
+---current window-size parity. Since resizing changes the parity when
+---an odd amount is applied, consecutive repetitions alternate sides.
 ---@return integer before_amount
 ---@return integer after_amount
 local function split_step(step, size)
-	local base = math.floor(step / 2)
-	local spare = step - 2 * base -- 0 or 1
+	local half = math.floor(step / 2)
+
+	if step % 2 == 0 then
+		return half, half
+	end
+
 	if size % 2 == 0 then
-		return base + spare, base
+		return half + 1, half
 	end
-	return base, base + spare
+
+	return half, half + 1
 end
 
----Take up to `want` cells from the windows AFTER us (3, then 4, ...).
----Growing the current window makes Neovim take space from the nearest window
----after us first, and only move on to the next one when the nearer one is at
----its minimum. So we only need to check that there is enough room and grow
----the current window; the farther windows stay untouched until needed.
----Returns how many cells were taken.
-local function take_after(d, want, current, winmin)
+---Estimate available space on one side.
+---
+---Walks through directional neighbours and sums the cells they can
+---give before reaching `min_size`.
+---
+---Traversal is bounded by the number of windows in the current tab.
+---Stops earlier when navigation reaches the current window, a boundary,
+---or a previously visited neighbour.
+---
+---This is an estimate. The actual resize result is measured separately
+---because layout constraints may differ from the estimate.
+local function room(d, win, current_nr, window_count, side, min_size, want)
+	local direction = d.key[side]
+	local total, last = 0, nil
+
+	for distance = 1, window_count do
+		-- winnr() accepts "h", "2h", "3h", etc.
+		local expression = distance == 1 and direction or distance .. direction
+		local nr = winnr(expression)
+
+		-- Directional navigation has reached its boundary.
+		if nr == 0 or nr == current_nr then
+			break
+		end
+
+		local id = win_getid(nr)
+
+		-- Stop if directional navigation returns a repeated window.
+		if id == last or id == win then
+			break
+		end
+
+		total = total + math.max(0, d.get(id) - min_size)
+
+		if total >= want then
+			return want
+		end
+
+		last = id
+	end
+
+	return total
+end
+
+---Grow the current window towards one side.
+---
+---Only requests the amount that the directional neighbours are estimated
+---to provide. Returns the actual number of cells gained.
+local function grow(d, win, current_nr, window_count, side, want, min_size)
 	if want <= 0 then
 		return 0
 	end
 
-	local room, last = 0, nil
-	for idx = 1, 64 do
-		local id = winid(idx .. d.after)
-		if id == last or id == current then
-			break
-		end
-		local sz = d.get(id)
-		if sz > winmin then
-			room = room + (sz - winmin)
-		end
-		last = id
-		if room >= want then
-			break
-		end
-	end
+	local available = room(d, win, current_nr, window_count, side, min_size, want)
 
-	local amount = math.min(want, room)
-	if amount > 0 then
-		d.set(current, d.get(current) + amount)
-	end
-	return amount
-end
-
----Take up to `want` cells from the windows BEFORE us (1 is nearest, then 2, ...).
----Shrinking a window hands its space to the window after it, so the freed
----cells flow towards us. Apply from the farthest donor to the nearest, and do
----NOT resize the current window afterwards (that would also eat from the
----windows after us).
----Returns how many cells were taken.
-local function take_before(d, want, current, winmin)
-	if want <= 0 then
+	if available <= 0 then
 		return 0
 	end
 
-	-- Fresh tables on every call: nothing survives between resizes
-	local donor_ids, donor_targets = {}, {}
-	local remaining, last_donor, last = want, 0, nil
-	for idx = 1, 64 do
-		if remaining <= 0 then
-			break
-		end
-		local id = winid(idx .. d.before)
-		if id == last or id == current then
-			break
-		end
-		local sz = d.get(id)
-		local take = sz > winmin and math.min(remaining, sz - winmin) or 0
-		donor_ids[idx] = id
-		donor_targets[idx] = sz - take
-		if take > 0 then
-			last_donor = idx
-		end
-		remaining = remaining - take
-		last = id
-	end
+	return stretch(d, win, side, available)
+end
 
-	if last_donor == 0 then
+---Shrink the current window towards one side.
+---
+---The neighbour on that side receives the released cells.
+---Never shrinks the window below `min_size`.
+---Returns the actual number of cells given away.
+local function shrink(d, win, side, want, min_size)
+	local amount = math.min(want, d.get(win) - min_size)
+
+	if amount <= 0 then
 		return 0
 	end
 
-	for i = last_donor, 1, -1 do
-		d.set(donor_ids[i], donor_targets[i])
-	end
-	return want - remaining
+	return -stretch(d, win, side, -amount)
 end
 
----One increase of `step` cells (window has neighbours on both sides).
----Half comes from each side; if a side cannot give its share, the other
----side covers the shortfall.
-local function increase_once(d, step, current, size, winmin)
+---Increase the current window by one repetition.
+---
+---Initially divides the requested amount between both sides.
+---If one side cannot provide its share, the other side covers the shortfall.
+local function increase_once(d, step, win, size, current_nr, window_count, min_size)
 	local want_before, want_after = split_step(step, size)
 
-	local taken = take_before(d, want_before, current, winmin)
-	taken = taken + take_after(d, want_after, current, winmin)
+	local taken_before = grow(d, win, current_nr, window_count, "before", want_before, min_size)
+	local taken_after = grow(d, win, current_nr, window_count, "after", want_after, min_size)
 
-	local short = step - taken
-	if short > 0 then
-		short = short - take_after(d, short, current, winmin)
+	local remaining = step - taken_before - taken_after
+
+	-- Give the shortfall to the after side first.
+	if remaining > 0 then
+		remaining = remaining - grow(d, win, current_nr, window_count, "after", remaining, min_size)
 	end
-	if short > 0 then
-		short = short - take_before(d, short, current, winmin)
+
+	-- Let the before side cover anything still remaining.
+	if remaining > 0 then
+		remaining = remaining - grow(d, win, current_nr, window_count, "before", remaining, min_size)
 	end
-	if short == step then
-		d.set(current, size + step)
+
+	-- Fallback when directional neighbour detection cannot represent
+	-- the actual split relationship. Let Neovim decide how to redistribute.
+	if remaining == step then
+		stretch(d, win, "after", step)
 	end
 end
 
----One decrease of `step` cells (window has neighbours on both sides).
----Half is given back through each edge.
-local function decrease_once(d, step, current, size, winmin)
-	local floor_size = math.max(1, winmin)
-	local amount = math.min(step, size - floor_size)
+---Decrease the current window by one repetition.
+---
+---Initially divides the released amount between both sides.
+---If one side cannot receive its share, the other side receives the shortfall.
+local function decrease_once(d, step, win, size, min_size)
+	local amount = math.min(step, size - min_size)
+
 	if amount <= 0 then
 		return
 	end
 
-	local from_before, from_after = split_step(amount, size)
+	local want_before, want_after = split_step(amount, size)
 
-	-- Before edge: grow the neighbour before us, it takes the cells from us.
-	if from_before > 0 then
-		local push = winid(d.before)
-		if push ~= current then
-			d.set(push, d.get(push) + from_before)
-		end
+	local given_before = shrink(d, win, "before", want_before, min_size)
+	local given_after = shrink(d, win, "after", want_after, min_size)
+
+	local remaining = amount - given_before - given_after
+
+	-- Give the shortfall to the after side first.
+	if remaining > 0 then
+		remaining = remaining - shrink(d, win, "after", remaining, min_size)
 	end
 
-	-- After edge: shrink ourselves, the cells go to the nearest window after us.
-	if from_after > 0 then
-		local now = d.get(current)
-		local target = math.max(floor_size, now - from_after)
-		if target < now then
-			d.set(current, target)
-		end
+	-- Let the before side receive anything still remaining.
+	if remaining > 0 then
+		shrink(d, win, "before", remaining, min_size)
 	end
 end
 
--- The only state kept between calls: when the current hold started, when
--- the last repeat arrived, and the fractional cells not yet applied.
--- It never stores anything about the layout. It is replaced whenever it is
--- older than HOLD_TIMEOUT_MS or belongs to a different key/window.
-local hold = nil
-
----Grow `step` smoothly the longer the key is held down.
----Speed follows an ease-in curve (t^2) from 1x to `max_multiplier`x, and the
----fractional part is carried over so the speed ramps without integer jumps.
+---Accelerate movement while the same operation is held.
+---
+---Uses a quadratic ease-in curve from 1x to max_multiplier.
+---Fractional movement is carried across repetitions to avoid losing
+---sub-cell speed increments during acceleration.
+---
+---A new hold begins when the direction, dimension, or window changes,
+---or when the interval between repetitions exceeds HOLD_TIMEOUT_MS.
 ---@param step integer
----@param key string identifies the held key (direction, dimension, window)
+---@param sign integer
+---@param dim Dimension
+---@param win integer
 ---@return integer
-local function accelerated(step, key)
+local function accelerated(step, sign, dim, win)
 	local acc = config.accelerate
 	local now = uv.hrtime() / 1e6
 
-	if not hold or hold.key ~= key or now - hold.last > HOLD_TIMEOUT_MS then
-		hold = { key = key, start = now, last = now, carry = 0 } -- a new hold begins
+	if not hold or hold.win ~= win or hold.sign ~= sign or hold.dim ~= dim or now - hold.last > HOLD_TIMEOUT_MS then
+		hold = {
+			win = win,
+			sign = sign,
+			dim = dim,
+			start = now,
+			last = now,
+			carry = 0,
+		}
 	end
+
 	hold.last = now
 
-	local t = (now - hold.start - acc.threshold_ms) / acc.ramp_ms
-	if t <= 0 then
+	local elapsed = now - hold.start - acc.threshold_ms
+
+	-- Keep the original speed until the threshold has passed.
+	if elapsed <= 0 then
 		return step
 	end
-	if t > 1 then
-		t = 1
-	end
 
-	hold.carry = hold.carry + step * (1 + (acc.max_multiplier - 1) * t * t)
-	local out = math.floor(hold.carry)
-	hold.carry = hold.carry - out
-	return out > step and out or step
+	-- A non-positive ramp means immediate maximum speed.
+	local t = acc.ramp_ms <= 0 and 1 or math.min(elapsed / acc.ramp_ms, 1)
+	local multiplier = math.max(1, acc.max_multiplier)
+
+	local speed = 1 + (multiplier - 1) * t * t
+
+	hold.carry = hold.carry + step * speed
+
+	local result = math.floor(hold.carry)
+	hold.carry = hold.carry - result
+
+	return result
 end
 
----sign: 1 = increase, -1 = decrease.
----The count is read synchronously (before vim.schedule) because
----vim.v.count1 is only valid while the mapping is running.
+---Execute a resize operation.
+---
+---`sign`:
+---  1  = increase
+--- -1  = decrease
+---
+---The count is read synchronously because vim.v.count1 is only valid
+---while the mapping is executing.
 local function run(sign, dim, step, count)
 	local d = assert(DIMS[dim], "dim must be 'width' or 'height'")
-	step = math.max(1, step or config.step)
 
-	-- An explicit count means "exactly this much": no acceleration
-	if config.accelerate.enabled and count == nil and vim.v.count == 0 then
-		step = accelerated(step, sign .. dim .. api.nvim_get_current_win())
+	-- The command-line window does not allow resizing other windows.
+	if fn.getcmdwintype() ~= "" then
+		return
 	end
 
-	-- More repetitions than the screen has cells can never matter
-	local limit = d.pos == 2 and o.columns or o.lines
-	local n = math.min(count or vim.v.count1, math.ceil(limit / step))
+	local win = api.nvim_get_current_win()
+	local limit = o[d.limit]
 
-	vim.schedule(function()
-		-- The command-line window does not allow resizing other windows
-		if fn.getcmdwintype() ~= "" then
-			return
+	if limit <= 0 then
+		return
+	end
+
+	step = math.min(limit, math.max(1, math.floor(step or config.step)))
+
+	-- An explicit count disables acceleration.
+	local has_count = count ~= nil or vim.v.count ~= 0
+
+	if config.accelerate.enabled and not has_count then
+		step = math.min(limit, accelerated(step, sign, dim, win))
+	else
+		hold = nil
+	end
+
+	local repeats = count
+
+	if repeats == nil then
+		repeats = vim.v.count1
+	end
+
+	repeats = math.max(0, math.floor(repeats))
+
+	if repeats == 0 then
+		return
+	end
+
+	-- No more than the available screen dimension can be moved.
+	local n = math.min(repeats, math.ceil(limit / step))
+	local total = math.min(step * n, limit)
+
+	-- Floating windows have no split neighbours.
+	-- Apply all repetitions in a single resize.
+	if api.nvim_win_get_config(win).relative ~= "" then
+		stretch(d, win, nil, sign * total)
+		return
+	end
+
+	-- Capture the current tab's window count once.
+	-- This also provides a strict upper bound for neighbour traversal.
+	local current_nr = winnr()
+	local window_count = winnr("$")
+
+	-- When there is no neighbour in a direction, winnr(direction)
+	-- returns the current window number.
+	local at_before = current_nr == winnr(d.key.before)
+	local at_after = current_nr == winnr(d.key.after)
+
+	-- There is no separator along this dimension.
+	if at_before and at_after then
+		return
+	end
+
+	local min_size = math.max(1, o[d.winmin])
+
+	-- Edge window: only one separator exists.
+	--
+	-- Preserve the original directional behavior:
+	-- increase moves the separator towards the after side;
+	-- decrease moves it towards the before side.
+	if at_before or at_after then
+		local side = at_before and "after" or "before"
+		local delta = sign * (at_before and 1 or -1) * total
+
+		if delta > 0 then
+			stretch(d, win, side, delta)
+		else
+			shrink(d, win, side, -delta, min_size)
 		end
 
-		local current = api.nvim_get_current_win()
-		local size = d.get(current)
+		return
+	end
 
-		-- Floating windows and edge windows behave the same on every repeat,
-		-- so all repeats collapse into a single resize.
-		if api.nvim_win_get_config(current).relative ~= "" then
-			d.set(current, math.max(1, size + sign * step * n))
-			return
+	-- Both sides exist.
+	-- Every repetition reads the live window size and distributes its
+	-- cells between both sides. No layout information is cached.
+	local once = sign > 0 and increase_once or decrease_once
+
+	for i = 1, n do
+		local amount = math.min(step, limit - (i - 1) * step)
+		local old_size = d.get(win)
+
+		if sign > 0 then
+			once(d, amount, win, old_size, current_nr, window_count, min_size)
+		else
+			once(d, amount, win, old_size, min_size)
 		end
 
-		local edge = edge_direction(d)
-		if edge then
-			d.set(current, math.max(1, size + sign * edge * step * n))
-			return
+		-- If the window did not change, remaining repetitions cannot
+		-- make progress under the current layout.
+		if d.get(win) == old_size then
+			break
 		end
-
-		-- Neighbours on both sides: every repeat reads the live layout and
-		-- splits its cells between both sides. Nothing is cached.
-		local winmin = o[d.winmin]
-		local once = sign > 0 and increase_once or decrease_once
-
-		for _ = 1, n do
-			once(d, step, current, size, winmin)
-			local new_size = d.get(current)
-			-- Nothing left to give or take: further repeats are wasted work
-			if new_size == size then
-				break
-			end
-			size = new_size
-		end
-	end)
+	end
 end
 
----Grow the current window evenly towards both sides.
----@param dim "width"|"height"
----@param step? integer cells per repetition (default: config.step)
----@param count? integer repetitions (default: vim.v.count1, e.g. `5<key>`)
+---Increase the current window.
+---
+---When the window has neighbours on both sides, space is taken from both.
+---When the window touches an outer edge, the original directional
+---separator behavior is preserved.
+---@param dim Dimension
+---@param step? integer Cells per repetition (default: config.step)
+---@param count? integer Number of repetitions (default: vim.v.count1)
 function M.increase(dim, step, count)
 	run(1, dim, step, count)
 end
 
----Shrink the current window evenly from both sides.
----@param dim "width"|"height"
----@param step? integer cells per repetition (default: config.step)
----@param count? integer repetitions (default: vim.v.count1)
+---Decrease the current window.
+---
+---When the window has neighbours on both sides, space is given to both.
+---When the window touches an outer edge, the original directional
+---separator behavior is preserved.
+---@param dim Dimension
+---@param step? integer Cells per repetition (default: config.step)
+---@param count? integer Number of repetitions (default: vim.v.count1)
 function M.decrease(dim, step, count)
 	run(-1, dim, step, count)
 end
