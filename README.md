@@ -113,6 +113,15 @@ resize.increase("width", {
 
 ## API
 
+Resize functions are not re-exported by `setup()`. Require `smart-resizing.resizer` directly:
+
+```lua
+local resizer = require("smart-resizing.resizer")
+
+resizer.increase("width")
+resizer.decrease("height", { step = 3 })
+```
+
 ### `increase(dim, opts?)`
 
 Grow the current window's width or height.
