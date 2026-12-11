@@ -23,7 +23,7 @@ function M.decrease(dim, opts)
 end
 
 ---Set up the smart-resizing plugin.
----@param opts? Config User configuration overrides.
+---@param opts? smart-resizing.Config User configuration overrides.
 function M.setup(opts)
     if opts and next(opts) then
         config = vim.tbl_deep_extend("force", config, opts)
