@@ -113,14 +113,21 @@ resize.increase("width", {
 
 ## API
 
-Resize functions are not re-exported by `setup()`. Require `smart-resizing.resizer` directly:
+### `setup(opts?)`
+
+Configure window-ratio preservation.
 
 ```lua
-local resizer = require("smart-resizing.resizer")
-
-resizer.increase("width")
-resizer.decrease("height", { step = 3 })
+require("smart-resizing").setup({
+    proportion = true,   -- default: true
+})
 ```
+
+| Option     | Type    | Default | Description                                     |
+|------------|---------|---------|-------------------------------------------------|
+| `proportion` | boolean | `true`  | Preserve window proportions on editor resize.   |
+
+Set `proportion = false` to disable ratio preservation.
 
 ### `increase(dim, opts?)`
 
