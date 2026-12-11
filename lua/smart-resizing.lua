@@ -14,9 +14,11 @@ local M = {}
 ---For height: `before` = top, `after` = bottom.
 ---@alias Side "before"|"after"
 
----`absolute` makes increase always grow and decrease always shrink the window.
----`relative` preserves the original directional separator behavior at outer edges.
----@alias ResizeBehavior "relative"|"absolute"
+---`absolute` always grows or shrinks the current window as requested.
+---
+---`edge-mirrored` mirrors the resize effect at opposite layout boundaries.
+---It is designed for mappings using pairs of opposing directional keys.
+---@alias ResizeBehavior "absolute"|"edge-mirrored"
 
 ---@class AccelerateConfig
 ---@field enabled boolean Whether hold acceleration is enabled.
@@ -90,7 +92,7 @@ local hold
 ---  - Width:  before = left, after = right.
 ---  - Height: before = top, after = bottom.
 ---
----The anchors keep the opposite edge fixed when resizing from a particular side:
+---The anchors keep the opposite edge fixed:
 ---  - before: keep the right/bottom edge fixed.
 ---  - after:  keep the left/top edge fixed.
 ---@type table<Dimension, DimensionSpec>
@@ -126,6 +128,7 @@ local DIMS = {
 	},
 }
 
+-- Window navigation and ID lookup.
 local winnr, win_getid = fn.winnr, fn.win_getid
 
 -- --- Resize primitives ------------------------------------------------------
@@ -204,22 +207,22 @@ end
 
 ---Estimate how much space neighbouring windows can release on one side.
 ---
----Starting from the current window, this function searches for neighbouring
----windows in the requested direction using `winnr()`.
+---Starting from the current window, this function traverses directional
+---neighbours using `winnr()`.
 ---
 ---Each neighbour contributes the number of cells it can release without
 ---being reduced below `min_size`.
 ---
----The search stops when:
+---Traversal stops when:
 ---  - The requested amount of space has been found.
 ---  - Navigation reaches a boundary or returns to the current window.
----  - Navigation no longer reaches a new window.
----  - The number of searched windows reaches the tab's window count.
+---  - A previously visited window is encountered.
+---  - The traversal reaches the tab's window-count limit.
 ---
 ---This is an estimate rather than a guarantee. The actual resize result is
 ---measured by `stretch()` after Neovim applies the layout changes.
 ---@param d DimensionSpec Dimension-specific operations.
----@param win integer Current window ID, used to detect a repeated window.
+---@param win integer Current window ID.
 ---@param current_nr integer Current window number in the tab.
 ---@param window_count integer Number of windows in the current tab.
 ---@param side Side Direction in which neighbouring windows are searched.
@@ -324,18 +327,27 @@ end
 local function increase_once(d, step, win, size, current_nr, window_count, min_size)
 	local want_before, want_after = split_step(step, size)
 
-	local taken_before = grow(d, win, current_nr, window_count, "before", want_before, min_size)
-	local taken_after = grow(d, win, current_nr, window_count, "after", want_after, min_size)
+	local taken_before = grow(
+		d, win, current_nr, window_count, "before", want_before, min_size
+	)
+	local taken_after = grow(
+		d, win, current_nr, window_count, "after", want_after, min_size
+	)
+
 	local remaining = step - taken_before - taken_after
 
-	-- First, let the after side provide any remaining space.
+	-- Let the after side provide any remaining space first.
 	if remaining > 0 then
-		remaining = remaining - grow(d, win, current_nr, window_count, "after", remaining, min_size)
+		remaining = remaining - grow(
+			d, win, current_nr, window_count, "after", remaining, min_size
+		)
 	end
 
-	-- Then, let the before side provide anything still remaining.
+	-- Let the before side provide anything still remaining.
 	if remaining > 0 then
-		remaining = remaining - grow(d, win, current_nr, window_count, "before", remaining, min_size)
+		remaining = remaining - grow(
+			d, win, current_nr, window_count, "before", remaining, min_size
+		)
 	end
 
 	-- If neither side provided space, let Neovim attempt to redistribute the layout.
@@ -371,12 +383,12 @@ local function decrease_once(d, step, win, size, min_size)
 	local given_after = shrink(d, win, "after", want_after, min_size)
 	local remaining = amount - given_before - given_after
 
-	-- First, let the after side receive any remaining reduction.
+	-- Let the after side receive any remaining reduction first.
 	if remaining > 0 then
 		remaining = remaining - shrink(d, win, "after", remaining, min_size)
 	end
 
-	-- Then, let the before side receive anything still remaining.
+	-- Let the before side receive anything still remaining.
 	if remaining > 0 then
 		shrink(d, win, "before", remaining, min_size)
 	end
@@ -456,19 +468,21 @@ end
 
 ---Execute a window resize operation.
 ---
----The options table is optional. When omitted, all default values are used.
----
 ---`absolute` (default):
 ---  - Increase always grows the current window.
 ---  - Decrease always shrinks the current window.
----  - The behavior is independent of the window's position.
+---  - The result is independent of the window's position in the layout.
 ---
----`relative`:
----  - Preserves the original directional separator behavior at outer edges.
----  - At the before edge, increase grows and decrease shrinks the window.
----  - At the after edge, increase shrinks and decrease grows the window.
+---`edge-mirrored`:
+---  - Designed for mappings that use pairs of opposing directional keys.
+---    Map one direction to `decrease` and its opposite to `increase`.
+---  - Between neighbouring windows, increase grows and decrease shrinks
+---    the current window, distributing changes across both sides.
+---  - At the before boundary (left/top), the same behavior is preserved.
+---  - At the after boundary (right/bottom), the effects are reversed:
+---      - Increase shrinks the current window.
+---      - Decrease grows the current window.
 ---
----Windows with neighbours on both sides distribute changes across both sides.
 ---Floating windows are resized directly because they have no split neighbours.
 ---
 ---An explicit `opts.count` or Normal-mode count disables hold acceleration.
@@ -491,8 +505,8 @@ local function run(sign, dim, opts)
 	local behavior = opts.behavior or "absolute"
 
 	-- Reject unsupported resize behaviors.
-	if behavior ~= "relative" and behavior ~= "absolute" then
-		error("behavior must be 'relative' or 'absolute'", 3)
+	if behavior ~= "absolute" and behavior ~= "edge-mirrored" then
+		error("behavior must be 'absolute' or 'edge-mirrored'", 3)
 	end
 
 	local d = assert(DIMS[dim], "dim must be 'width' or 'height'")
@@ -538,34 +552,34 @@ local function run(sign, dim, opts)
 		return
 	end
 
-	-- Capture the current tab's window information for neighbour traversal.
+	-- Get the current window number and the number of windows in this tab.
 	local current_nr = winnr()
 	local window_count = winnr("$")
 
-	-- A window is at an edge when directional navigation returns itself.
+	-- A window is at an outer boundary when navigation returns itself.
 	local at_before = current_nr == winnr(d.key.before)
 	local at_after = current_nr == winnr(d.key.after)
 
-	-- There is no separator to resize along this dimension.
+	-- No separator exists along this dimension.
 	if at_before and at_after then
 		return
 	end
 
 	local min_size = math.max(1, o[d.winmin])
 
-	-- Windows at an outer edge have only one separator to work with.
+	-- Boundary windows have only one side available for resizing.
 	if at_before or at_after then
 		local side = at_before and "after" or "before"
 
 		if behavior == "absolute" then
-			-- Absolute behavior keeps increase/decrease semantics independent of edge.
+			-- Always preserve the requested effect on the current window.
 			if sign > 0 then
 				grow(d, win, current_nr, window_count, side, total, min_size)
 			else
 				shrink(d, win, side, total, min_size)
 			end
 		else
-			-- Relative behavior preserves the original separator direction.
+			-- Reverse the resize effect at the after boundary.
 			local delta = sign * (at_before and 1 or -1) * total
 
 			if delta > 0 then
@@ -579,16 +593,16 @@ local function run(sign, dim, opts)
 	end
 
 	-- Interior windows distribute each repetition across both sides.
-	local once = sign > 0 and increase_once or decrease_once
-
 	for i = 1, n do
 		local amount = math.min(step, limit - (i - 1) * step)
 		local old_size = d.get(win)
 
 		if sign > 0 then
-			once(d, amount, win, old_size, current_nr, window_count, min_size)
+			increase_once(
+				d, amount, win, old_size, current_nr, window_count, min_size
+			)
 		else
-			once(d, amount, win, old_size, min_size)
+			decrease_once(d, amount, win, old_size, min_size)
 		end
 
 		-- Stop when the current layout cannot make further progress.
@@ -602,23 +616,24 @@ end
 
 ---Increase the current window's width or height.
 ---
----By default, the operation uses `"absolute"` behavior:
----  - The current window always grows.
----  - Its position in the layout does not change the meaning of increase.
+---`absolute` is the default behavior: the current window always grows.
 ---
----Use `behavior = "relative"` to preserve the original directional separator
----behavior at outer edges.
+---Use `behavior = "edge-mirrored"` for mappings using opposing directional
+---keys. Map one direction to `decrease` and its opposite to `increase`.
+---
+---With this behavior:
+---  - Between neighbours and at the before boundary, the current window grows.
+---  - At the after boundary, the current window shrinks instead.
 ---
 ---Options:
----  - `behavior`: `"absolute"` or `"relative"`; defaults to `"absolute"`.
+---  - `behavior`: `"absolute"` or `"edge-mirrored"`; defaults to `"absolute"`.
 ---  - `step`: cells to gain per repetition; defaults to `config.step`.
 ---  - `count`: number of repetitions; defaults to `vim.v.count1`.
 ---
 ---Examples:
 ---  `increase("width")`
----  `increase("width", { behavior = "relative" })`
+---  `increase("width", { behavior = "edge-mirrored" })`
 ---  `increase("width", { step = 2, count = 3 })`
----  `increase("height", { behavior = "absolute", step = 2, count = 3 })`
 ---@param dim Dimension Dimension to increase: `"width"` or `"height"`.
 ---@param opts? ResizeOpts Per-call resize options.
 function M.increase(dim, opts)
@@ -627,26 +642,27 @@ end
 
 ---Decrease the current window's width or height.
 ---
----By default, the operation uses `"absolute"` behavior:
----  - The current window always shrinks.
----  - Its position in the layout does not change the meaning of decrease.
+---`absolute` is the default behavior: the current window always shrinks.
 ---
----Use `behavior = "relative"` to preserve the original directional separator
----behavior at outer edges.
+---Use `behavior = "edge-mirrored"` for mappings using opposing directional
+---keys. Map one direction to `decrease` and its opposite to `increase`.
+---
+---With this behavior:
+---  - Between neighbours and at the before boundary, the current window shrinks.
+---  - At the after boundary, the current window grows instead.
 ---
 ---The current window is not intentionally reduced below `winminwidth`
 ---or `winminheight`.
 ---
 ---Options:
----  - `behavior`: `"absolute"` or `"relative"`; defaults to `"absolute"`.
+---  - `behavior`: `"absolute"` or `"edge-mirrored"`; defaults to `"absolute"`.
 ---  - `step`: cells to release per repetition; defaults to `config.step`.
 ---  - `count`: number of repetitions; defaults to `vim.v.count1`.
 ---
 ---Examples:
 ---  `decrease("width")`
----  `decrease("width", { behavior = "relative" })`
+---  `decrease("width", { behavior = "edge-mirrored" })`
 ---  `decrease("height", { step = 2, count = 3 })`
----  `decrease("height", { behavior = "absolute", step = 2, count = 3 })`
 ---@param dim Dimension Dimension to decrease: `"width"` or `"height"`.
 ---@param opts? ResizeOpts Per-call resize options.
 function M.decrease(dim, opts)
@@ -658,8 +674,7 @@ end
 ---Provided values are deep-merged into the existing configuration.
 ---Unspecified fields keep their current values.
 ---
----This changes the defaults used by subsequent resize operations.
----Per-call options can still override `step` for one operation.
+---Per-call options can still override `step` and `behavior`.
 ---
 ---Examples:
 ---  `setup({ step = 2 })`
