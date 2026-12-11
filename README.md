@@ -24,7 +24,7 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 ```lua
 {
     "sontungexpt/smart-resizing.nvim",
-    lazy = true,
+    lazy = false,  -- Set this to true if you set proportion = false 
     opts = {
         -- Preserve window proportions when the editor is resized.
         proportion = true,
