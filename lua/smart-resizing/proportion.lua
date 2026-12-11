@@ -117,9 +117,6 @@ function M.setup()
             end
         end,
     })
-
-    -- Capture the initial window ratios and editor dimensions.
-    sync_window_ratios()
 end
 
 return M

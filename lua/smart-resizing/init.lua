@@ -30,12 +30,7 @@ function M.setup(opts)
     end
 
     if config.proportion then
-        vim.api.nvim_create_autocmd('WinNew', {
-            once = true,
-            callback = function()
-                require("smart-resizing.proportion").setup()
-            end,
-        })
+        require("smart-resizing.proportion").setup()
     end
 end
 
